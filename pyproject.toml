@@ -1,5 +1,5 @@
 [project]
-name = "yugabytedb-mcp-server"
+name = "iflow-mcp_yugabyte-yugabytedb-mcp-server"
 version = "1.0.3"
 description = "Add your description here"
 readme = "README.md"
@@ -11,3 +11,6 @@ dependencies = [
     "psycopg2-binary>=2.9.10",
     "boto3>=1.42.37",
 ]
+
+[project.scripts]
+yugabytedb_mcp_server = "server:main"

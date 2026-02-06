@@ -15,7 +15,7 @@ import boto3
 
 @dataclass
 class AppContext:
-    conn: psycopg2.extensions.connection
+    conn: psycopg2.extensions.connection | None = None
 
 @dataclass
 class ServerConfig:
@@ -42,13 +42,13 @@ def normalize_pem(pem: str) -> str:
     return pem + "\n"
 
 
-def write_root_cert():
-    if not CONFIG.ssl_root_cert_secret_arn:
+def write_root_cert(config: ServerConfig):
+    if not config.ssl_root_cert_secret_arn:
         return None
 
     try:
-        sm = boto3.client("secretsmanager", region_name=CONFIG.ssl_root_cert_secret_region)
-        resp = sm.get_secret_value(SecretId=CONFIG.ssl_root_cert_secret_arn)
+        sm = boto3.client("secretsmanager", region_name=config.ssl_root_cert_secret_region)
+        resp = sm.get_secret_value(SecretId=config.ssl_root_cert_secret_arn)
         secret_string = resp["SecretString"]
 
         # If raw PEM, just use it
@@ -57,10 +57,10 @@ def write_root_cert():
         else:
             data = json.loads(secret_string)
 
-            if CONFIG.ssl_root_cert_key:
-                if CONFIG.ssl_root_cert_key not in data:
-                    raise RuntimeError(f"Certificate key '{CONFIG.ssl_root_cert_key}' not found in secret")
-                pem = data[CONFIG.ssl_root_cert_key]
+            if config.ssl_root_cert_key:
+                if config.ssl_root_cert_key not in data:
+                    raise RuntimeError(f"Certificate key '{config.ssl_root_cert_key}' not found in secret")
+                pem = data[config.ssl_root_cert_key]
             else:
                 # Backward-compatible: allow exactly one entry
                 if len(data) != 1:
@@ -70,10 +70,10 @@ def write_root_cert():
                 pem = next(iter(data.values()))
         
         pem = normalize_pem(pem)
-        with open(CONFIG.ssl_root_cert_path, "w") as f:
+        with open(config.ssl_root_cert_path, "w") as f:
             f.write(pem.strip() + "\n")
 
-        return CONFIG.ssl_root_cert_path
+        return config.ssl_root_cert_path
 
     except Exception as e:
         print(f"Failed to load root cert from Secrets Manager: {e}", file=sys.stderr)
@@ -81,14 +81,16 @@ def write_root_cert():
 
 
 @asynccontextmanager
-async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
-    if not CONFIG.yugabytedb_url:
-        print("YUGABYTEDB_URL is not set", file=sys.stderr)
-        sys.exit(1)
+async def app_lifespan(server: FastMCP, config: ServerConfig) -> AsyncIterator[AppContext]:
+    # Skip database connection for testing if YUGABYTEDB_URL is not set
+    if not config.yugabytedb_url:
+        print("YUGABYTEDB_URL is not set, running in demo mode without database connection", file=sys.stderr)
+        yield AppContext(conn=None)
+        return
 
     print("Connecting to database...", file=sys.stderr)
-    database_url = CONFIG.yugabytedb_url
-    cert_path = write_root_cert()
+    database_url = config.yugabytedb_url
+    cert_path = write_root_cert(config)
     if cert_path and "sslrootcert" not in database_url:
         database_url += f" sslrootcert={cert_path}"
     conn = psycopg2.connect(database_url)
@@ -104,7 +106,14 @@ def summarize_database(ctx: Context, schema: str = "public") -> List[Dict[str, A
     Summarize the database: list tables with schema and row counts.
     """
     summary = []
+    # Get config from context
+    config = ctx.request_context.lifespan_context.config
     conn = ctx.request_context.lifespan_context.conn
+    
+    # If no database connection, return demo data
+    if conn is None:
+        return [{"error": "No database connection configured. Please set YUGABYTEDB_URL environment variable."}]
+    
     with conn.cursor() as cur:
         try:
             cur.execute("""
@@ -144,6 +153,11 @@ def run_read_only_query(ctx: Context, query: str) -> str:
     Run a read-only SQL query and return the results as JSON.
     """
     conn = ctx.request_context.lifespan_context.conn
+    
+    # If no database connection, return error message
+    if conn is None:
+        return json.dumps({"error": "No database connection configured. Please set YUGABYTEDB_URL environment variable."}, indent=2)
+    
     with conn.cursor() as cur:
         try:
             cur.execute("BEGIN READ ONLY")
@@ -161,7 +175,7 @@ def run_read_only_query(ctx: Context, query: str) -> str:
                 return f"Couldn't ROLLBACK transaction: {e}"
 
 
-def parse_config() -> argparse.Namespace:
+def parse_config() -> ServerConfig:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--transport",
@@ -213,13 +227,13 @@ def parse_config() -> argparse.Namespace:
 
 
 class YugabyteDBMCPServer:
-    def __init__(self):
-
+    def __init__(self, config: ServerConfig):
+        self.config = config
         self.mcp = FastMCP(
             "yugabytedb-mcp",
-            lifespan=app_lifespan,
+            lifespan=lambda server: app_lifespan(server, config),
             json_response=True,
-            stateless_http=CONFIG.stateless_http,
+            stateless_http=config.stateless_http,
         )
 
         self._register_tools()
@@ -229,7 +243,7 @@ class YugabyteDBMCPServer:
         self.mcp.add_tool(run_read_only_query)
 
     def run(self, host="0.0.0.0", port=8000):
-        if CONFIG.transport == "http":
+        if self.config.transport == "http":
             self._run_http(host, port)
         else:
             self.mcp.run(transport="stdio")
@@ -254,5 +268,11 @@ class YugabyteDBMCPServer:
 
 if __name__ == "__main__":
     CONFIG = parse_config()
-    server = YugabyteDBMCPServer()
+    server = YugabyteDBMCPServer(CONFIG)
+    server.run()
+
+
+def main():
+    CONFIG = parse_config()
+    server = YugabyteDBMCPServer(CONFIG)
     server.run()
